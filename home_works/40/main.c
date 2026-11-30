@@ -1,10 +1,9 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_log.h"
 #include "esp_timer.h"
-#include <esp_log.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #define LED_GPIO GPIO_NUM_5
 #define BUTTON_GPIO GPIO_NUM_4
@@ -15,12 +14,13 @@
 #define UART_TX_PIN GPIO_NUM_15
 #define UART_RX_PIN GPIO_NUM_16
 #define UART_BUF_SIZE 256
+#define UART_READ_WAIT 10
 
 #define SUPERLOOP_DELAY_MS 10
 
 static const char *TAG = "MAIN";
 
-static bool is_led_on = false;
+static bool is_turn_uart_led_on = false;
 static bool button_stable_state;
 static bool last_button_read;
 static int64_t last_button_changed_us;
@@ -28,7 +28,7 @@ static int64_t last_button_changed_us;
 static void led_init(void) {
     ESP_ERROR_CHECK(gpio_reset_pin(LED_GPIO));
     ESP_ERROR_CHECK(gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT));
-    ESP_ERROR_CHECK(gpio_set_level(LED_GPIO, is_led_on));
+    ESP_ERROR_CHECK(gpio_set_level(LED_GPIO, 0));
 }
 
 static void button_init(void) {
@@ -57,7 +57,7 @@ static void uart_init(void) {
 
     ESP_ERROR_CHECK(uart_param_config(UART_PORT, &config));
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT, UART_BUF_SIZE, UART_BUF_SIZE, 0, NULL, 0));
-    uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    ESP_ERROR_CHECK(uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 }
 
 void app_main(void) {
@@ -79,18 +79,23 @@ void app_main(void) {
                 button_stable_state = button_read;
 
                 if (button_read == 0) {
-                    is_led_on = !is_led_on;
-                    gpio_set_level(LED_GPIO, is_led_on);
-
-                    uint8_t message = is_led_on ? 0x01 : 0x00;
-                    uart_write_bytes(UART_PORT, &message, sizeof(message));
-
-                    ESP_LOGI(TAG, "is_led_on: %d", is_led_on);
+                    is_turn_uart_led_on = !is_turn_uart_led_on;
+                    
+                    uint8_t message_out = is_turn_uart_led_on ? 0x01 : 0x00;
+                    uart_write_bytes(UART_PORT, &message_out, sizeof(message_out));
                 }
             }
         }
 
         last_button_read = button_read;
+
+        uint8_t message_in;
+        int len = uart_read_bytes(UART_PORT, &message_in, sizeof(message_in), pdMS_TO_TICKS(UART_READ_WAIT));
+        if (len < 0) {
+            ESP_LOGE(TAG, "UART read ERROR");
+        } else if (len > 0) {
+            gpio_set_level(LED_GPIO, message_in == 0x01);
+        }
 
         vTaskDelay(pdMS_TO_TICKS(SUPERLOOP_DELAY_MS));
     }

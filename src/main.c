@@ -1,141 +1,100 @@
-#include "clock.h"
-#include "display.h"
-#include "driver/i2c_master.h"
+#include "driver/gpio.h"
+#include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "font.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "i2c.h"
-#include "sensor.h"
-#include "spi.h"
-#include "uart.h"
-#include <string.h>
 
-#define UPDATE_DISPLAY_TIME_INTERVAL_US 1000000
-#define READ_SENSOR_INTERVAL_US 1000000
+#define LED_GPIO GPIO_NUM_5
+#define BUTTON_GPIO GPIO_NUM_4
+#define BUTTON_DEBOUNCE_US 20000
+
+#define UART_PORT UART_NUM_1
+#define UART_BAUD_RATE 115200
+#define UART_TX_PIN GPIO_NUM_15
+#define UART_RX_PIN GPIO_NUM_16
+#define UART_BUF_SIZE 256
+#define UART_READ_WAIT 10
+
 #define SUPERLOOP_DELAY_MS 10
 
 static const char *TAG = "MAIN";
 
-static int64_t last_clock_read_us = 0;
+static bool is_turn_uart_led_on = false;
+static bool button_stable_state;
+static bool last_button_read;
+static int64_t last_button_changed_us;
 
-static const char *days[] = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"};
-
-static char current_cmd[UART_BUFFER_SIZE] = "TEMP";
-static char read_cmd[UART_BUFFER_SIZE];
-
-static sensor_measurements_t latest;
-
-static void update_display_clock(void) {
-    clock_time_t current_time;
-
-    esp_err_t get_time_error = clock_get_time(&current_time);
-    if (get_time_error == ESP_OK) {
-        char time_buff[20];
-        snprintf(time_buff, sizeof(time_buff), "%02d:%02d:%02d", current_time.hour, current_time.min, current_time.sec);
-
-        char date_buff[20];
-        snprintf(date_buff, sizeof(date_buff), "%s %02d.%02d.%04d", days[current_time.dow - 1], current_time.day, current_time.month, current_time.year);
-
-        esp_err_t time_error = display_show_text(1, 40, time_buff);
-        if (time_error != ESP_OK) {
-            ESP_LOGE(TAG, "Update display clock time failed");
-        }
-
-        esp_err_t date_error = display_show_text(3, 22, date_buff);
-        if (date_error != ESP_OK) {
-            ESP_LOGE(TAG, "Update display clock date failed");
-        }
-    } else {
-        ESP_LOGE(TAG, "Update display clock failed");
-    }
+static void led_init(void) {
+    ESP_ERROR_CHECK(gpio_reset_pin(LED_GPIO));
+    ESP_ERROR_CHECK(gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT));
+    ESP_ERROR_CHECK(gpio_set_level(LED_GPIO, 0));
 }
 
-static void update_display_sensor_data(void) {
-    char data_buff[10];
-    if (strcmp(current_cmd, uart_valid_cmds[CMD_PRES]) == 0) {
-        snprintf(data_buff, sizeof(data_buff), "%4dHPA", latest.pressure_hpa);
-    } else if (strcmp(current_cmd, uart_valid_cmds[CMD_TEMP]) == 0) {
-        snprintf(data_buff, sizeof(data_buff), "%6dC", latest.temp_c);
-    } else if (strcmp(current_cmd, uart_valid_cmds[CMD_HUM]) == 0) {
-        snprintf(data_buff, sizeof(data_buff), "%6d%%", latest.humidity_pct);
-    }
+static void button_init(void) {
+    gpio_config_t config = {
+        .pin_bit_mask = 1ULL << BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&config));
 
-    esp_err_t show_error = display_show_text(5, 40, data_buff);
-    if (show_error != ESP_OK) {
-        ESP_LOGE(TAG, "Update display sensor data failed");
-    }
+    last_button_read = gpio_get_level(BUTTON_GPIO);
+    button_stable_state = last_button_read;
+    last_button_changed_us = esp_timer_get_time();
 }
 
-static void poll_sensor_data(void) {
-    if (sensor_state == SENSOR_IDLE) {
-        if (esp_timer_get_time() - last_sensor_start_us >= READ_SENSOR_INTERVAL_US) {
-            if (sensor_start_measurement() == ESP_OK) {
-                sensor_state = SENSOR_WAITING;
-            }
-            last_sensor_start_us = esp_timer_get_time();
-        }
-    } else {
-        esp_err_t error = sensor_finish_measurement(&latest, 0);
-        if (error == ESP_OK) {
-            sensor_state = SENSOR_IDLE;
-            update_display_sensor_data();
-        } else if (error != ESP_ERR_TIMEOUT) {
-            ESP_LOGE(TAG, "Sensor measurement failed");
-            sensor_state = SENSOR_IDLE;
-        }
-    }
-}
+static void uart_init(void) {
+    uart_config_t config = {
+        .baud_rate = UART_BAUD_RATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+    };
 
-static bool update_current_cmd(void) {
-    if (read_cmd[0] != '\0') {
-        strncpy(current_cmd, read_cmd, sizeof(read_cmd) - 1);
-        read_cmd[0] = '\0';
-
-        return true;  
-    }
-
-    return false;
+    ESP_ERROR_CHECK(uart_param_config(UART_PORT, &config));
+    ESP_ERROR_CHECK(uart_driver_install(UART_PORT, UART_BUF_SIZE, UART_BUF_SIZE, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 }
 
 void app_main(void) {
-    // I2C bus init and devices add, config & check
-    i2c_bus_init();
-    i2c_device_config(DISPLAY_ADDRESS, &display_handle);
-    i2c_device_config(CLOCK_ADDRESS, &clock_handle);
-
-    // I2C device setup
-    display_setup();
-
-    // SPI bus init and devices add, config & check
-    spi_bus_init();
-    spi_add_device(SENSOR_SPI_CS_GPIO, &sensor_handle);
-    spi_check_device_id(sensor_handle, SENSOR_ID_REG, SENSOR_ID);
-
-    // SPI device setup
-    sensor_setup();
-    
-    // UART init
+    led_init();
+    button_init();
     uart_init();
-    
-    // Init values read and start up update
-    sensor_init_read(&latest);
-    update_display_clock();
-    update_display_sensor_data();
 
-    uart_print_cmds();
+    while (1) {
+        int64_t now = esp_timer_get_time();
 
-     while (1) {
-        uart_read_cmd(read_cmd, current_cmd);
+        bool button_read = gpio_get_level(BUTTON_GPIO);
 
-        poll_sensor_data();
+        if (button_read != last_button_read) {
+            last_button_changed_us = now;
+        }
 
-        if ((esp_timer_get_time() - last_clock_read_us >= UPDATE_DISPLAY_TIME_INTERVAL_US) || update_current_cmd()) {
-            update_display_clock();
-            update_display_sensor_data();
+        if (now - last_button_changed_us >= BUTTON_DEBOUNCE_US) {
+            if (button_read != button_stable_state) {
+                button_stable_state = button_read;
 
-            last_clock_read_us = esp_timer_get_time();
+                if (button_read == 0) {
+                    is_turn_uart_led_on = !is_turn_uart_led_on;
+                    
+                    uint8_t message_out = is_turn_uart_led_on ? 0x01 : 0x00;
+                    uart_write_bytes(UART_PORT, &message_out, sizeof(message_out));
+                }
+            }
+        }
+
+        last_button_read = button_read;
+
+        uint8_t message_in;
+        int len = uart_read_bytes(UART_PORT, &message_in, sizeof(message_in), pdMS_TO_TICKS(UART_READ_WAIT));
+        if (len < 0) {
+            ESP_LOGE(TAG, "UART read ERROR");
+        } else if (len > 0) {
+            gpio_set_level(LED_GPIO, message_in == 0x01);
         }
 
         vTaskDelay(pdMS_TO_TICKS(SUPERLOOP_DELAY_MS));
