@@ -1,35 +1,67 @@
 #include "driver/gpio.h"
-#include "driver/uart.h"
+#include "driver/ledc.h"
+#include "driver/pulse_cnt.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define LED_GPIO GPIO_NUM_5
-#define BUTTON_GPIO GPIO_NUM_4
+#define BUTTON_GPIO GPIO_NUM_21
+
+#define ENC_DT_GPIO GPIO_NUM_1
+#define ENC_CLK_GPIO GPIO_NUM_2
+
+#define DC_GPIO GPIO_NUM_8
+
 #define BUTTON_DEBOUNCE_US 20000
 
-#define UART_PORT UART_NUM_1
-#define UART_BAUD_RATE 115200
-#define UART_TX_PIN GPIO_NUM_15
-#define UART_RX_PIN GPIO_NUM_16
-#define UART_BUF_SIZE 256
-#define UART_READ_WAIT 10
+#define ENC_PCNT_HIGH_LIMIT 1000
+#define ENC_PCNT_LOW_LIMIT -1000
+#define ENC_GLITCH_NS 10000
+#define ENC_COUNTS_PER_REV 80
 
-#define SUPERLOOP_DELAY_MS 10
+#define TARGET_ANGLE_STEP_DEG 90
+#define TARGET_ANGLE_MAX_DEG 180
+
+#define PWM_FREQUENCY_HZ 20000
+#define PWM_RESOLUTION LEDC_TIMER_10_BIT
+#define PWM_PERIOD_OFFSET 0
+#define PWM_MIN_DUTY 0
+#define PWM_MAX_DUTY ((1U << PWM_RESOLUTION) - 1)
+#define PWM_START_DUTY PWM_MIN_DUTY
+#define PWM_SPEED_MODE LEDC_LOW_SPEED_MODE
+#define PWM_CHANNEL LEDC_CHANNEL_0
+#define PWM_TIMER LEDC_TIMER_0
+#define PWM_CLOCK_SOURCE LEDC_AUTO_CLK
+#define PWM_STOP_DUTY 220
+#define PWM_RUN_MAX_DUTY 500
+
+#define SUPERLOOP_DELAY 10
+
+#define PID_KP 14
+#define PID_KI 100
+#define PID_KD 0.25f
+#define PID_DT (SUPERLOOP_DELAY / 1000.0f)
+#define KI_MAX_VALUE (250.0f / PID_KI)
+#define KI_ZONE_COUNT 2
+#define KD_MIN_VALUE -30
 
 static const char *TAG = "MAIN";
 
-static bool is_turn_uart_led_on = false;
-static bool button_stable_state;
-static bool last_button_read;
-static int64_t last_button_changed_us;
+static uint8_t button_prev_read = 1;
+static uint8_t button_stable_state = 1;
+static int64_t button_last_changed_us = 0;
+static int16_t target_deg = 0;
+static int target_count = 0;
 
-static void led_init(void) {
-    ESP_ERROR_CHECK(gpio_reset_pin(LED_GPIO));
-    ESP_ERROR_CHECK(gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT));
-    ESP_ERROR_CHECK(gpio_set_level(LED_GPIO, 0));
-}
+static pcnt_unit_handle_t enc_handle = NULL;
+static int enc_count = 0;
+
+static int error_count = 0;
+static float integral = 0.0f;
+static int prev_error_count = 0;
+
+static uint16_t pwm_dc_duty = 0;
 
 static void button_init(void) {
     gpio_config_t config = {
@@ -41,62 +73,206 @@ static void button_init(void) {
     };
     ESP_ERROR_CHECK(gpio_config(&config));
 
-    last_button_read = gpio_get_level(BUTTON_GPIO);
-    button_stable_state = last_button_read;
-    last_button_changed_us = esp_timer_get_time();
+    button_prev_read = gpio_get_level(BUTTON_GPIO);
+    button_stable_state = button_prev_read;
+    button_last_changed_us = esp_timer_get_time();
+
+    ESP_LOGI(TAG, "BUTTON init successful - GPIO: %d", BUTTON_GPIO);
 }
 
-static void uart_init(void) {
-    uart_config_t config = {
-        .baud_rate = UART_BAUD_RATE,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+static void encoder_init(void) {
+    pcnt_unit_config_t unit_config = {
+        .high_limit = ENC_PCNT_HIGH_LIMIT,
+        .low_limit = ENC_PCNT_LOW_LIMIT,
+        .flags.accum_count = true,
     };
+    ESP_ERROR_CHECK(pcnt_new_unit(&unit_config, &enc_handle));
 
-    ESP_ERROR_CHECK(uart_param_config(UART_PORT, &config));
-    ESP_ERROR_CHECK(uart_driver_install(UART_PORT, UART_BUF_SIZE, UART_BUF_SIZE, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    pcnt_glitch_filter_config_t filter_config = {
+        .max_glitch_ns = ENC_GLITCH_NS,
+    };
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(enc_handle, &filter_config));
+
+    pcnt_chan_config_t chan_a_config = {
+        .edge_gpio_num = ENC_CLK_GPIO,
+        .level_gpio_num = ENC_DT_GPIO,
+    };
+    pcnt_channel_handle_t chan_a = NULL;
+    ESP_ERROR_CHECK(pcnt_new_channel(enc_handle, &chan_a_config, &chan_a));
+
+    pcnt_chan_config_t chan_b_config = {
+        .edge_gpio_num = ENC_DT_GPIO,
+        .level_gpio_num = ENC_CLK_GPIO,
+    };
+    pcnt_channel_handle_t chan_b = NULL;
+    ESP_ERROR_CHECK(pcnt_new_channel(enc_handle, &chan_b_config, &chan_b));
+
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_a, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_a, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_b, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_b, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+
+    ESP_ERROR_CHECK(pcnt_unit_add_watch_point(enc_handle, ENC_PCNT_HIGH_LIMIT));
+    ESP_ERROR_CHECK(pcnt_unit_add_watch_point(enc_handle, ENC_PCNT_LOW_LIMIT));
+
+    ESP_ERROR_CHECK(pcnt_unit_enable(enc_handle));
+    ESP_ERROR_CHECK(pcnt_unit_clear_count(enc_handle));
+    ESP_ERROR_CHECK(pcnt_unit_start(enc_handle));
+
+    ESP_LOGI(TAG, "ENCODER (PCNT) init successful - GPIO DT: %d | GPIO CLK: %d", ENC_DT_GPIO, ENC_CLK_GPIO);
 }
 
-void app_main(void) {
-    led_init();
-    button_init();
-    uart_init();
+static void pwm_init(void) {
+    ledc_timer_config_t timer_config = {
+        .speed_mode = PWM_SPEED_MODE,
+        .timer_num = PWM_TIMER,
+        .duty_resolution = PWM_RESOLUTION,
+        .freq_hz = PWM_FREQUENCY_HZ,
+        .clk_cfg = PWM_CLOCK_SOURCE,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_config));
 
-    while (1) {
-        int64_t now = esp_timer_get_time();
+    ledc_channel_config_t channel_config = {
+        .gpio_num = DC_GPIO,
+        .speed_mode = PWM_SPEED_MODE,
+        .channel = PWM_CHANNEL,
+        .timer_sel = PWM_TIMER,
+        .duty = PWM_START_DUTY,
+        .hpoint = PWM_PERIOD_OFFSET,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
+}
 
-        bool button_read = gpio_get_level(BUTTON_GPIO);
+static void pwm_set_duty(uint16_t duty) {
+    if (duty > PWM_MAX_DUTY)
+        duty = PWM_MAX_DUTY;
 
-        if (button_read != last_button_read) {
-            last_button_changed_us = now;
+    esp_err_t set_error = ledc_set_duty(PWM_SPEED_MODE, PWM_CHANNEL, duty);
+    if (set_error != ESP_OK) {
+        ESP_LOGE(TAG, "Set duty error: %s", esp_err_to_name(set_error));
+    }
+
+    esp_err_t update_error = ledc_update_duty(PWM_SPEED_MODE, PWM_CHANNEL);
+    if (update_error != ESP_OK) {
+        ESP_LOGE(TAG, "Update duty error: %s", esp_err_to_name(update_error));
+    }
+}
+
+static void change_target_angle(void) {
+    target_deg += TARGET_ANGLE_STEP_DEG;
+    if (target_deg > TARGET_ANGLE_MAX_DEG) {
+        target_deg = TARGET_ANGLE_MAX_DEG;
+    }
+}
+
+static void button_poll(void) {
+    int64_t now = esp_timer_get_time();
+
+    uint8_t button_read_raw = gpio_get_level(BUTTON_GPIO);
+
+    if (button_read_raw != button_prev_read) {
+        button_last_changed_us = now;
+    }
+
+    if (now - button_last_changed_us >= BUTTON_DEBOUNCE_US) {
+        if (button_read_raw != button_stable_state) {
+            button_stable_state = button_read_raw;
+
+            if (button_stable_state == 0) {
+                change_target_angle();
+            }
         }
+    }
 
-        if (now - last_button_changed_us >= BUTTON_DEBOUNCE_US) {
-            if (button_read != button_stable_state) {
-                button_stable_state = button_read;
+    button_prev_read = button_read_raw;
+}
 
-                if (button_read == 0) {
-                    is_turn_uart_led_on = !is_turn_uart_led_on;
-                    
-                    uint8_t message_out = is_turn_uart_led_on ? 0x01 : 0x00;
-                    uart_write_bytes(UART_PORT, &message_out, sizeof(message_out));
-                }
+static void encoder_poll(void) {
+    esp_err_t err = pcnt_unit_get_count(enc_handle, &enc_count);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Get count error: %s", esp_err_to_name(err));
+    }
+}
+
+static int convertDegToCount(int16_t deg) {
+    return deg * ENC_COUNTS_PER_REV / 360;
+}
+
+static int16_t convertCountToDeg(int enc) {
+    return enc * 360 / ENC_COUNTS_PER_REV;
+}
+
+static void calculate_error(void) {
+    target_count = convertDegToCount(target_deg);
+    error_count = target_count - enc_count;
+}
+
+static void log_data(bool is_init) {
+    static int logged_enc_count = 0;
+
+    if (is_init || logged_enc_count != enc_count) {
+        int16_t enc_deg = convertCountToDeg(enc_count);
+        int16_t error_deg = target_deg - enc_deg;
+
+        ESP_LOGI(TAG, "Target: %4d deg (%3d count) | Current: %4d deg (%3d count) | Error: %4d deg (%3d count) | PWM duty: %4d", target_deg, target_count, enc_deg, enc_count, error_deg, error_count,
+                 pwm_dc_duty);
+
+        logged_enc_count = enc_count;
+    }
+}
+
+static void pid_control(void) {
+    if (error_count <= 0) {
+        pwm_dc_duty = 0;
+        integral = 0;
+    } else {
+        if (error_count <= KI_ZONE_COUNT) {
+            integral += error_count * PID_DT;
+
+            if (integral > KI_MAX_VALUE) {
+                integral = KI_MAX_VALUE;
             }
         }
 
-        last_button_read = button_read;
+        float derivative = (error_count - prev_error_count) / PID_DT;
 
-        uint8_t message_in;
-        int len = uart_read_bytes(UART_PORT, &message_in, sizeof(message_in), pdMS_TO_TICKS(UART_READ_WAIT));
-        if (len < 0) {
-            ESP_LOGE(TAG, "UART read ERROR");
-        } else if (len > 0) {
-            gpio_set_level(LED_GPIO, message_in == 0x01);
+        int p_term = PID_KP * error_count;
+        int i_term = PID_KI * integral;
+        int d_term = PID_KD * derivative;
+
+        if (d_term < KD_MIN_VALUE) {
+            d_term = KD_MIN_VALUE;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(SUPERLOOP_DELAY_MS));
+        pwm_dc_duty = PWM_STOP_DUTY + p_term + i_term + d_term;
+
+        if (pwm_dc_duty > PWM_RUN_MAX_DUTY) {
+            pwm_dc_duty = PWM_RUN_MAX_DUTY;
+        }
+    }
+
+    pwm_set_duty(pwm_dc_duty);
+
+    prev_error_count = error_count;
+}
+
+void app_main(void) {
+    button_init();
+    encoder_init();
+    pwm_init();
+
+    log_data(true);
+
+    while (1) {
+        button_poll();
+        encoder_poll();
+
+        calculate_error();
+
+        pid_control();
+
+        log_data(false);
+
+        vTaskDelay(pdMS_TO_TICKS(SUPERLOOP_DELAY));
     }
 }
